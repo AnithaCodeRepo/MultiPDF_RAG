@@ -1,42 +1,53 @@
 
 import os
+import re
 import tempfile
 import streamlit as st
+
+from dotenv import load_dotenv
 
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import ChatPromptTemplate
-from dotenv import load_dotenv
-
-load_dotenv()
 
 
 # --------------------------------------------------
-# 1. STREAMLIT CONFIGURATION
+# 1. CONFIGURATION
 # --------------------------------------------------
 
 st.set_page_config(
-    page_title="Multi-PDF RAG Assistant",
+    page_title="Multi-PDF RAG",
     page_icon="📚",
     layout="wide"
 )
 
-st.title("📚 Multi-PDF RAG Assistant")
-
-st.write(
-    "Upload multiple PDF documents and ask questions "
-    "across all documents simultaneously."
-)
+st.title("Multi-PDF RAG Assistant")
 
 
 # --------------------------------------------------
-# 2. SESSION STATE INITIALIZATION
+# 2. LOAD API KEY
+# --------------------------------------------------
+
+load_dotenv()
+
+api_key = os.getenv("OPENAI_API_KEY")
+
+if not api_key:
+    st.error("OPENAI_API_KEY not found in .env file.")
+    st.stop()
+
+
+# --------------------------------------------------
+# 3. SESSION STATE
 # --------------------------------------------------
 
 if "vectorstore" not in st.session_state:
     st.session_state.vectorstore = None
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
 if "indexed_files" not in st.session_state:
     st.session_state.indexed_files = []
@@ -44,19 +55,6 @@ if "indexed_files" not in st.session_state:
 if "chunk_count" not in st.session_state:
     st.session_state.chunk_count = 0
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-
-# --------------------------------------------------
-# 3. API KEY CONFIGURATION
-# --------------------------------------------------
-api_key = os.getenv("OPENAI_API_KEY")
-
-if not api_key:
-    st.error("OpenAI API key not found in .env file.")
-    st.stop()
-   
 
 # --------------------------------------------------
 # 4. INITIALIZE MODELS
@@ -84,53 +82,54 @@ llm = get_llm()
 
 
 # --------------------------------------------------
-# 5. PDF UPLOAD SECTION
+# 5. PDF UPLOAD
 # --------------------------------------------------
 
-st.sidebar.header("📂 Upload Documents")
+st.sidebar.header("Upload PDF Documents")
 
 uploaded_files = st.sidebar.file_uploader(
-    "Upload multiple PDF files",
+    "Select multiple PDF files",
     type=["pdf"],
     accept_multiple_files=True
 )
 
 chunk_size = st.sidebar.slider(
     "Chunk Size",
-    min_value=300,
-    max_value=2000,
-    value=1000,
-    step=100
+    min_value=10,
+    max_value=100,
+    value=30,
+    step=10
 )
 
 chunk_overlap = st.sidebar.slider(
     "Chunk Overlap",
     min_value=0,
-    max_value=500,
-    value=200,
-    step=50
+    max_value=50,
+    value=20,
+    step=5
 )
 
-build_index = st.sidebar.button(
-    "🚀 Build Vector Database",
+build_button = st.sidebar.button(
+    "Build Vector Database",
     type="primary",
     use_container_width=True
 )
 
 
 # --------------------------------------------------
-# 6. LOAD MULTIPLE PDF DOCUMENTS
+# 6. LOAD ALL PDF DOCUMENTS
 # --------------------------------------------------
 
 def load_pdfs(files):
 
-    documents = []
+    all_documents = []
 
     for uploaded_file in files:
 
         temp_path = None
 
         try:
+
             with tempfile.NamedTemporaryFile(
                 delete=False,
                 suffix=".pdf"
@@ -141,25 +140,23 @@ def load_pdfs(files):
 
             loader = PyPDFLoader(temp_path)
 
-            pdf_documents = loader.load()
+            documents = loader.load()
 
-            for document in pdf_documents:
+            for document in documents:
 
-                document.metadata["source"] = (
-                    uploaded_file.name
-                )
+                document.metadata["source"] = uploaded_file.name
 
-                # PyPDFLoader uses zero-based page numbers.
+                # Convert zero-based page to one-based page
                 document.metadata["page"] = (
                     int(document.metadata.get("page", 0)) + 1
                 )
 
-            documents.extend(pdf_documents)
+            all_documents.extend(documents)
 
         except Exception as e:
 
             st.warning(
-                f"Could not process {uploaded_file.name}: {e}"
+                f"Error processing {uploaded_file.name}: {e}"
             )
 
         finally:
@@ -167,7 +164,7 @@ def load_pdfs(files):
             if temp_path and os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    return documents
+    return all_documents
 
 
 # --------------------------------------------------
@@ -176,19 +173,19 @@ def load_pdfs(files):
 
 def split_documents(documents):
 
-    text_splitter = RecursiveCharacterTextSplitter(
+    splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         separators=["\n\n", "\n", " ", ""]
     )
 
-    chunks = text_splitter.split_documents(documents)
+    chunks = splitter.split_documents(documents)
 
     return chunks
 
 
 # --------------------------------------------------
-# 8. CREATE ONE FAISS VECTOR DATABASE
+# 8. BUILD SINGLE FAISS DATABASE
 # --------------------------------------------------
 
 def create_vectorstore(chunks):
@@ -205,42 +202,33 @@ def create_vectorstore(chunks):
 # 9. BUILD INDEX
 # --------------------------------------------------
 
-if build_index:
+if build_button:
 
     if not uploaded_files:
 
-        st.sidebar.error(
-            "Please upload at least one PDF."
-        )
+        st.sidebar.error("Upload at least one PDF.")
 
     else:
 
-        with st.spinner("Processing and indexing PDFs..."):
+        with st.spinner("Loading, chunking and embedding PDFs..."):
 
             try:
 
-                # Load all PDFs
                 documents = load_pdfs(uploaded_files)
 
                 if not documents:
-                    st.error(
-                        "No readable PDF pages were found."
-                    )
+                    st.error("No readable PDF documents found.")
                     st.stop()
 
-                # Split all documents together
                 chunks = split_documents(documents)
 
                 if not chunks:
-                    st.error(
-                        "No text chunks were generated."
-                    )
+                    st.error("No text chunks generated.")
                     st.stop()
 
-                # Create a single vector database
                 vectorstore = create_vectorstore(chunks)
 
-                # Store in Streamlit session state
+                # Store everything in session state
                 st.session_state.vectorstore = vectorstore
 
                 st.session_state.chunk_count = len(chunks)
@@ -249,10 +237,9 @@ if build_index:
                     file.name for file in uploaded_files
                 ]
 
-                # Clear previous conversation
                 st.session_state.messages = []
 
-                st.success("Vector database built successfully!")
+                st.success("Indexing completed successfully!")
 
             except Exception as e:
 
@@ -260,31 +247,23 @@ if build_index:
 
 
 # --------------------------------------------------
-# 10. DISPLAY INDEXING INFORMATION
+# 10. DISPLAY INDEXING SUMMARY
 # --------------------------------------------------
 
 if st.session_state.vectorstore is not None:
 
-    st.subheader("📊 Indexing Summary")
+    st.subheader("Indexing Summary")
 
-    col1, col2 = st.columns(2)
+    st.write(
+        "Uploaded: " +
+        ", ".join(st.session_state.indexed_files)
+    )
 
-    with col1:
-        st.metric(
-            "Total Chunks Indexed",
-            st.session_state.chunk_count
-        )
+    st.write(
+        f"Indexed {st.session_state.chunk_count} chunks."
+    )
 
-    with col2:
-        st.metric(
-            "PDF Files Indexed",
-            len(st.session_state.indexed_files)
-        )
-
-    with st.expander("View Indexed Documents"):
-
-        for filename in st.session_state.indexed_files:
-            st.write(f"📄 {filename}")
+    st.divider()
 
 
 # --------------------------------------------------
@@ -293,7 +272,7 @@ if st.session_state.vectorstore is not None:
 
 def get_answer(question):
 
-    # Retrieve relevant chunks from ALL PDFs
+    # Search across all uploaded PDFs
     retrieved_docs = (
         st.session_state.vectorstore.similarity_search(
             question,
@@ -302,7 +281,7 @@ def get_answer(question):
     )
 
     context_parts = []
-    sources = []
+    source_map = {}
 
     for index, doc in enumerate(retrieved_docs, start=1):
 
@@ -313,6 +292,11 @@ def get_answer(question):
         page = doc.metadata.get(
             "page", "Unknown"
         )
+
+        source_map[index] = {
+            "filename": filename,
+            "page": page
+        }
 
         context_parts.append(
             f"""
@@ -325,47 +309,47 @@ def get_answer(question):
             """
         )
 
-        sources.append({
-            "filename": filename,
-            "page": page,
-            "content": doc.page_content
-        })
-
     context = "\n\n".join(context_parts)
 
+    # Prompt
     prompt = ChatPromptTemplate.from_messages([
+
         (
             "system",
             """
-            You are a document-based question answering assistant.
+            You are a professional document question-answering assistant.
 
-            Answer questions using ONLY the supplied document context.
+            Answer the user's question using ONLY the supplied context.
 
-            Rules:
-            1. Do not invent information.
-            2. If the answer is not available in the context,
-               clearly state that.
-            3. Cite supporting information using [Source 1],
-               [Source 2], etc.
-            4. Preserve important facts and figures.
-            5. If multiple documents contain relevant information,
-               combine the information where appropriate.
+            Instructions:
+
+            1. Give a clear and concise answer.
+            2. Never invent facts or information.
+            3. If the answer is unavailable, say:
+               "The information is not available in the uploaded documents."
+            4. Cite every factual answer using source identifiers.
+            5. Use the exact format [Source 1], [Source 2], etc.
+            6. Cite only sources that actually support the answer.
+            7. Do not include a separate Sources section.
+            8. Do not guess page numbers or filenames.
             """
         ),
+
         (
             "human",
             """
-            Document Context:
+            DOCUMENT CONTEXT:
 
             {context}
 
-            User Question:
+            QUESTION:
 
             {question}
 
-            Provide a clear and accurate answer with source citations.
+            Provide the answer with source identifiers.
             """
         )
+
     ])
 
     chain = prompt | llm
@@ -375,108 +359,114 @@ def get_answer(question):
         "question": question
     })
 
-    return response.content, sources
+    answer = response.content.strip()
+
+    # Extract source identifiers cited by the LLM
+    cited_ids = re.findall(
+        r"\[Source\s+(\d+)\]",
+        answer,
+        re.IGNORECASE
+    )
+
+    # Remove source identifiers from displayed answer
+    clean_answer = re.sub(
+        r"\s*\[Source\s+\d+\]",
+        "",
+        answer,
+        flags=re.IGNORECASE
+    ).strip()
+
+    # Map cited identifiers to filename and page
+    sources = []
+
+    for source_id in cited_ids:
+
+        index = int(source_id)
+
+        if index in source_map:
+
+            source = source_map[index]
+
+            if source not in sources:
+                sources.append(source)
+
+    return clean_answer, sources
 
 
 # --------------------------------------------------
-# 12. CHAT INTERFACE
+# 12. ASK QUESTIONS
 # --------------------------------------------------
 
-st.divider()
-
-st.subheader("💬 Ask Questions Across Your PDFs")
+st.subheader("Ask Questions")
 
 if st.session_state.vectorstore is None:
 
     st.info(
-        "Upload multiple PDFs and build the vector database "
-        "to start asking questions."
+        "Upload PDFs and build the vector database to begin."
     )
 
 else:
 
-    # Display conversation history
+    # Display previous questions and answers
     for message in st.session_state.messages:
 
-        with st.chat_message(message["role"]):
+        st.text(message["formatted"])
 
-            st.markdown(message["content"])
-
-            if message.get("sources"):
-
-                with st.expander("📚 View Answer Sources"):
-
-                    for source in message["sources"]:
-
-                        st.markdown(
-                            f"""
-                            **File:** {source['filename']}
-
-                            **Page:** {source['page']}
-                            """
-                        )
-
-    # Accept user question
+    # User question
     question = st.chat_input(
-        "Ask a question about your uploaded PDFs..."
+        "Enter your question..."
     )
 
     if question:
 
-        st.session_state.messages.append({
-            "role": "user",
-            "content": question
-        })
+        with st.spinner("Searching all uploaded PDFs..."):
 
-        with st.chat_message("user"):
-            st.markdown(question)
+            try:
 
-        with st.chat_message("assistant"):
+                answer, sources = get_answer(question)
 
-            with st.spinner("Searching documents..."):
+                # Format sources in requested format
+                if sources:
 
-                try:
-
-                    answer, sources = get_answer(question)
-
-                    st.markdown(answer)
-
-                    st.markdown("### 📚 Sources")
-
-                    for i, source in enumerate(
-                        sources, start=1
-                    ):
-
-                        st.markdown(
-                            f"""
-                            **[Source {i}]**
-
-                            - File: `{source['filename']}`
-                            - Page: {source['page']}
-                            """
-                        )
-
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": answer,
-                        "sources": sources
-                    })
-
-                except Exception as e:
-
-                    st.error(
-                        f"Error generating answer: {e}"
+                    source_text = " | ".join(
+                        [
+                            f"{source['filename']} - page {source['page']}"
+                            for source in sources
+                        ]
                     )
+
+                else:
+
+                    source_text = "No supporting source identified."
+
+                # Final output format
+                formatted_output = (
+                    f"Q: {question}\n\n"
+                    f"A: {answer}\n"
+                    f"   Sources: {source_text}"
+                )
+
+                # Store in session state
+                st.session_state.messages.append({
+                    "formatted": formatted_output
+                })
+
+                st.rerun()
+
+            except Exception as e:
+
+                st.error(f"Question answering failed: {e}")
 
 
 # --------------------------------------------------
-# 13. CLEAR CHAT
+# 13. CLEAR CONVERSATION
 # --------------------------------------------------
 
 if st.sidebar.button(
-    "🗑️ Clear Conversation",
+    "Clear Conversation",
     use_container_width=True
 ):
 
     st.session_state.messages = []
+
     st.rerun()
